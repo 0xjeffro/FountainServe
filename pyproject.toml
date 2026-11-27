@@ -1,0 +1,19 @@
+[project]
+name = "fountainserve"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Jeffro", email = "0xjeffro@gmail.com" }
+]
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "sglang==0.5.23",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.6,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-root = ""
