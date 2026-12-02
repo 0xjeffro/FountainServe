@@ -110,10 +110,27 @@ def main() -> None:
     runner.init_cuda_graphs()
     print("decode graph bs:", runner.decode_cuda_graph_capture_bs)
 
-    # Create a batch of fake requests as input for prefill.
+    # Run only one mode per process: the KV allocator is stateful, so running 0b after 0a
+    # would get different page-table rows / KV slots and could hide bugs behind 0a's KV.
+    mode = sys.argv[2] if len(sys.argv) > 2 else "0a"
+
+    # Same fake prompts for both modes, so their output tokens can be compared.
     batch_size, input_len = 4, 32
     np.random.seed(0)
     input_ids = np.random.randint(0, 10000, (batch_size, input_len), dtype=np.int32)
+
+    if mode == "0a":
+        run_0a(runner, input_ids)
+    elif mode == "0b":
+        run_0b(runner, input_ids)
+    else:
+        raise ValueError(f"unknown mode: {mode}")
+
+
+def run_0a(runner, input_ids) -> None:
+    """Milestone 0a: drive ModelRunner through Req / ScheduleBatch."""
+    # Create a batch of fake requests as input for prefill.
+    batch_size = len(input_ids)
     sampling_params = SamplingParams(temperature=0, max_new_tokens=16)
 
     reqs = []
@@ -155,7 +172,23 @@ def main() -> None:
         batch.prefill_input_ids_cpu = None
 
     forward_batch = ForwardBatch.init_new(batch, runner, return_hidden_states_before_norm=False)
+    print("========================")
+    for name in ["input_ids", "positions", "seq_lens", "req_pool_indices", "out_cache_loc", "extend_prefix_lens",
+                 "extend_seq_lens"]:
+        v = getattr(forward_batch, name)
+        print(f"{name:20s}", tuple(v.shape), v.tolist()[:8], "...")
     print("mode:", forward_batch.forward_mode, "tokens:", forward_batch.input_ids.shape)
+    print("========================")
+    """
+    input_ids            (128,) [2732, 9845, 3264, 4859, 9225, 7891, 4373, 5874] ...
+    positions            (128,) [0, 1, 2, 3, 4, 5, 6, 7] ...
+    seq_lens             (4,) [32, 32, 32, 32] ...
+    req_pool_indices     (4,) [4093, 4094, 4095, 4096] ...
+    out_cache_loc        (128,) [1, 2, 3, 4, 5, 6, 7, 8] ...
+    extend_prefix_lens   (4,) [0, 0, 0, 0] ...
+    extend_seq_lens      (4,) [32, 32, 32, 32] ...
+    mode: 1 tokens: torch.Size([128])
+    """
 
     with torch.no_grad():
         logits_output = runner.forward(forward_batch).logits_output
@@ -179,10 +212,45 @@ def main() -> None:
             ms = (time.perf_counter() - t0) * 1000
             outputs.append(tokens.tolist())
             if step == 0:
+                print("******************")
                 print("mode:", fb.forward_mode.name, "seq_lens:", fb.seq_lens.tolist())
+                for name in ["input_ids", "positions", "seq_lens", "req_pool_indices", "out_cache_loc"]:
+                    v = getattr(fb, name)
+                    print(f"  decode {name:18s}", tuple(v.shape), v.tolist())
+                print("******************")
             print(f"decode step {step}: {ms:.2f} ms")
 
     print("req0 tokens:", [o[0] for o in outputs])
+
+
+def _short(t, head=2) -> str:
+    """Format a 1-D tensor as [a, b, ... z] for compact printing."""
+    v = t.tolist()
+    if len(v) <= head + 1:
+        return str(v)
+    return "[" + ", ".join(map(str, v[:head])) + f", ... {v[-1]}] (len {len(v)})"
+
+
+def run_0b(runner, input_ids) -> None:
+    """Milestone 0b: build ForwardBatch manually, without Req / ScheduleBatch."""
+    batch_size, input_len = input_ids.shape
+
+    # page-table rows, one per request
+    req_pool_indices = runner.req_to_token_pool.alloc_rows(batch_size)
+
+    # KV slots for every prompt token
+    out_cache_loc = runner.token_to_kv_pool_allocator.alloc(batch_size * input_len)
+
+    # write slots into the page table: row i, positions 0..input_len-1
+    for i, req_pool_idx in enumerate(req_pool_indices):
+        runner.req_to_token_pool.req_to_token[req_pool_idx, :input_len] = out_cache_loc[i * input_len:(i + 1) * input_len]
+
+    print("req_pool_indices:", req_pool_indices)
+    print("out_cache_loc:", _short(out_cache_loc))
+    for i, req_pool_idx in enumerate(req_pool_indices):
+        print(f"page table req{i} (row {req_pool_idx}):",
+              _short(runner.req_to_token_pool.req_to_token[req_pool_idx, :input_len]))
+
 
 if __name__ == '__main__':
     main()
