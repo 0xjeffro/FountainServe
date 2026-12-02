@@ -27,7 +27,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from types import SimpleNamespace
 import torch
 from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode, ForwardBatch, ForwardMode
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 import time
 
@@ -281,6 +281,44 @@ def run_0b(runner, input_ids) -> None:
     for i, req_pool_idx in enumerate(req_pool_indices):
         print(f"page table req{i} (row {req_pool_idx}):",
               _short(runner.req_to_token_pool.req_to_token[req_pool_idx, :input_len]))
+
+    # ---- fake batch for prefill ----
+    # Stands in for ScheduleBatch: provides only the attributes ForwardBatch.init_new reads
+    # (found with AttrSpy in 0a); everything else reads as None.
+    device = runner.device
+    seq_lens = [input_len] * batch_size
+
+    class Fake(SimpleNamespace):
+        def __getattr__(self, name):  # any attribute we didn't set reads as None
+            return None
+
+    batch = Fake(
+        forward_mode=ForwardMode.EXTEND,
+        input_ids=torch.tensor(input_ids.reshape(-1), dtype=torch.int64, device=device),
+        req_pool_indices=torch.tensor(req_pool_indices, dtype=torch.int64, device=device),
+        req_pool_indices_cpu=torch.tensor(req_pool_indices, dtype=torch.int64),
+        out_cache_loc=out_cache_loc,
+        seq_lens=torch.tensor(seq_lens, dtype=torch.int64, device=device),
+        seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int64),
+        orig_seq_lens=torch.tensor(seq_lens, dtype=torch.int32, device=device),
+        seq_lens_sum=sum(seq_lens),
+        extend_lens=seq_lens,
+        prefix_lens=[0] * batch_size,
+        extend_num_tokens=sum(seq_lens),
+        extend_logprob_start_lens=seq_lens,
+        multimodal_inputs=[None] * batch_size,
+        # init_new also reads per-request fields (rid, lora_id, token_type_ids, ...), so reqs are Fake too
+        reqs=[Fake(rid=i, lora_id=None, extend_end=input_len, full_untruncated_fill_ids=input_ids[i])
+              for i in range(batch_size)],
+        spec_algorithm=SpeculativeAlgorithm.NONE,
+        return_hidden_states_mode=CaptureHiddenMode.NULL,  # must be the enum, not int 0
+        dp_prefill_cuda_graph_max_prefix_len=0,
+    )
+    fb = ForwardBatch.init_new(batch, runner, return_hidden_states_before_norm=False)
+    with torch.no_grad():
+        logits_output = runner.forward(fb).logits_output
+    next_token_ids = logits_output.next_token_logits.argmax(-1)  # greedy; no sampling_info needed
+    print("prefill next tokens:", next_token_ids.tolist())
 
 
 if __name__ == '__main__':
