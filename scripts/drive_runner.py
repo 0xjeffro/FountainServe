@@ -38,6 +38,30 @@ class DummyTreeCache(SimpleNamespace):
     def evict(self, params): pass
     def maybe_hand_to_session(self, req): pass
 
+
+class AttrSpy:
+    """Wraps an object and records every attribute read from it (reads/writes pass through)."""
+
+    def __init__(self, obj):
+        self.__dict__["_obj"] = obj
+        self.__dict__["_seen"] = {}
+
+    def __getattr__(self, name):
+        value = getattr(self._obj, name)
+        self._seen.setdefault(name, value)
+        return value
+
+    def __setattr__(self, name, value):  # writes go straight to the real object
+        setattr(self._obj, name, value)
+
+    def report(self, title):
+        print(f"--- {title}: {len(self._seen)} attributes read ---")
+        for name, v in self._seen.items():
+            if isinstance(v, torch.Tensor):
+                v = f"Tensor{tuple(v.shape)} {v.dtype}"
+            print(f"  {name:40s} {str(v)[:60]}")
+
+
 def main() -> None:
     server_args = ServerArgs(
         model_path=sys.argv[1],
@@ -171,7 +195,9 @@ def run_0a(runner, input_ids) -> None:
         batch.input_ids = batch.prefill_input_ids_cpu.to(batch.device, non_blocking=True)
         batch.prefill_input_ids_cpu = None
 
-    forward_batch = ForwardBatch.init_new(batch, runner, return_hidden_states_before_norm=False)
+    spy = AttrSpy(batch)
+    forward_batch = ForwardBatch.init_new(spy, runner, return_hidden_states_before_norm=False)
+    spy.report("prefill")
     print("========================")
     for name in ["input_ids", "positions", "seq_lens", "req_pool_indices", "out_cache_loc", "extend_prefix_lens",
                  "extend_seq_lens"]:
@@ -204,7 +230,12 @@ def run_0a(runner, input_ids) -> None:
 
             batch.input_ids = tokens.to(torch.int64)
             batch.prepare_for_decode()
-            fb = ForwardBatch.init_new(batch, runner, return_hidden_states_before_norm=False)
+            if step == 0:
+                spy = AttrSpy(batch)
+                fb = ForwardBatch.init_new(spy, runner, return_hidden_states_before_norm=False)
+                spy.report("decode")
+            else:
+                fb = ForwardBatch.init_new(batch, runner, return_hidden_states_before_norm=False)
             logits_output = runner.forward(fb).logits_output
             tokens = runner.sample(logits_output, fb)
 
