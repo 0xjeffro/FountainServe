@@ -317,8 +317,52 @@ def run_0b(runner, input_ids) -> None:
     fb = ForwardBatch.init_new(batch, runner, return_hidden_states_before_norm=False)
     with torch.no_grad():
         logits_output = runner.forward(fb).logits_output
-    next_token_ids = logits_output.next_token_logits.argmax(-1)  # greedy; no sampling_info needed
+    next_token_ids = logits_output.next_token_logits.argmax(-1)  # greedy, no sampling_info needed
     print("prefill next tokens:", next_token_ids.tolist())
+
+
+    # ---- decode: one new token per request per step ----
+    outputs = [next_token_ids.tolist()]
+    tokens = next_token_ids
+    req_pool_indices_t = batch.req_pool_indices
+    with torch.no_grad():
+        for step in range(15):
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+
+            # bookkeeping: 1 slot per request, written at column = current length
+            positions = torch.tensor(seq_lens, dtype=torch.int64, device=device)   # before +1
+            slots = runner.token_to_kv_pool_allocator.alloc(batch_size)
+            runner.req_to_token_pool.req_to_token[req_pool_indices_t, positions] = slots.to(torch.int32)
+            seq_lens = [n + 1 for n in seq_lens]
+
+            batch = Fake(
+                forward_mode=ForwardMode.DECODE,
+                input_ids=tokens.to(torch.int64),
+                req_pool_indices=req_pool_indices_t,
+                out_cache_loc=slots,
+                seq_lens=torch.tensor(seq_lens, dtype=torch.int64, device=device),
+                seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int64),
+                orig_seq_lens=torch.tensor(seq_lens, dtype=torch.int32, device=device),
+                multimodal_inputs=[None] * batch_size,
+                reqs=[Fake(rid=i, lora_id=None) for i in range(batch_size)],
+                spec_algorithm=SpeculativeAlgorithm.NONE,
+                return_hidden_states_mode=CaptureHiddenMode.NULL,
+                dp_prefill_cuda_graph_max_prefix_len=0,
+            )
+            fb = ForwardBatch.init_new(batch, runner, return_hidden_states_before_norm=False)
+            logits_output = runner.forward(fb).logits_output
+            tokens = logits_output.next_token_logits.argmax(-1)
+
+            torch.cuda.synchronize()
+            ms = (time.perf_counter() - t0) * 1000
+            outputs.append(tokens.tolist())
+            if step == 0:
+                for name in ["input_ids", "positions", "seq_lens", "req_pool_indices", "out_cache_loc"]:
+                    print(f"  decode {name:18s}", getattr(fb, name).tolist())
+            print(f"decode step {step}: {ms:.2f} ms")
+
+    print("req0 tokens:", [o[0] for o in outputs])
 
 
 if __name__ == '__main__':
