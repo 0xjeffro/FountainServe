@@ -17,6 +17,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.llama import LlamaForCausalLM
+from sglang.srt.models.registry import ModelRegistry
 from sglang.srt.runtime_context import get_schedule
 from sglang.srt.utils import add_prefix
 from torch import nn
@@ -29,6 +30,7 @@ from fountainserve.models.personaplex.architecture import (
     TEMPORAL_TRANSFORMER,
     TEXT_CARD,
 )
+from fountainserve.models.personaplex.hf_config import PERSONAPLEX_ARCH
 ## from sglang_omni.models.personaplex.components.depformer import Depformer
 
 BACKBONE_LAYER_PREFIX = "transformer.layers."
@@ -186,4 +188,6 @@ class PersonaPlexForCausalLM(nn.Module):
         ## self.depformer.load_reference_weights(depformer)
 
 
-EntryClass = PersonaPlexForCausalLM
+def register() -> None:
+    """Make SGLang resolve the shim config's architecture to this class."""
+    ModelRegistry.models[PERSONAPLEX_ARCH] = PersonaPlexForCausalLM
